@@ -111,6 +111,7 @@ _BANNER_COLORS = {
     "DONE_STAGING": {"dark": "#30D158", "light": "#30D158"},
     "UPLOADING": {"dark": "#0A84FF", "light": "#0A84FF"},
     "PAUSED": {"dark": "#FF9F0A", "light": "#FF9F0A"},
+    "STOPPED": {"dark": "#FF9F0A", "light": "#FF9F0A"},
     "COMPLETE": {"dark": "#30D158", "light": "#30D158"},
 }
 
@@ -122,6 +123,7 @@ _BANNER_TEXT = {
     "DONE_STAGING": "Images staged — you can now start the upload (Step 4)",
     "UPLOADING": "Uploading images to the server…",
     "PAUSED": "Upload paused — press Resume to continue",
+    "STOPPED": "Upload stopped — press Start Upload to continue",
     "COMPLETE": "All images uploaded successfully!",
 }
 
@@ -982,7 +984,8 @@ class UploaderWindow(QMainWindow):
         self.upload_pause_btn.clicked.connect(self.pause_upload)
         self.upload_pause_btn.setEnabled(False)
         self.upload_pause_btn.setToolTip(
-            "Pauses the upload. No data is lost — you can resume anytime."
+            "Short break when everything is nominal, to temporarily free up bandwidth.\n"
+            "Images already being sent finish first. Press Resume to continue."
         )
         ctrl_layout.addWidget(self.upload_pause_btn)
 
@@ -991,7 +994,8 @@ class UploaderWindow(QMainWindow):
         self.upload_stop_btn.clicked.connect(self.stop_upload)
         self.upload_stop_btn.setEnabled(False)
         self.upload_stop_btn.setToolTip(
-            "Stops the upload. Images already copied are safe and can be " "uploaded next time."
+            "Done for now, or something is wrong.\n"
+            "Images already being sent finish first. Start Upload continues with the rest."
         )
         ctrl_layout.addWidget(self.upload_stop_btn)
         layout.addLayout(ctrl_layout)
@@ -1179,7 +1183,7 @@ class UploaderWindow(QMainWindow):
         """Update the top status banner.
 
         *state* must be one of:
-        READY, COPYING, DONE_COPYING, UPLOADING, PAUSED, COMPLETE
+        READY, COPYING, DONE_COPYING, UPLOADING, PAUSED, STOPPED, COMPLETE
         """
         text = _BANNER_TEXT.get(state, state)
         self.status_banner.setText(text)
@@ -1791,15 +1795,22 @@ class UploaderWindow(QMainWindow):
         self.upload_pause_btn.setEnabled(False)
         self.upload_pause_btn.setText("⏸  Pause")
         self.upload_stop_btn.setEnabled(False)
-        self.current_file_label.setText("Upload completed")
         self.workers_label.setText("")
-        self.set_banner_state("COMPLETE")
-        self.log("Upload finished")
         counts = self.update_counts()
         uploaded = counts.get("uploaded", 0)
         failed = counts.get("failed", 0)
         active = counts.get("staged", 0) + counts.get("uploading", 0)
         total = uploaded + failed + active
+
+        if active > 0:
+            self.current_file_label.setText(f"Upload stopped — {active} image(s) still to upload")
+            self.set_banner_state("STOPPED")
+            self.log(f"Upload stopped with {active} image(s) still to upload")
+        else:
+            self.current_file_label.setText("Upload completed")
+            self.set_banner_state("COMPLETE")
+            self.log("Upload finished")
+
         if active == 0 and total > 0:
             self.upload_progress.setMaximum(total)
             self.upload_progress.setValue(uploaded + failed)

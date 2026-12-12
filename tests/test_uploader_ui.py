@@ -500,6 +500,8 @@ class TestUploadCompletionProgress:
 
         ui_window.on_upload_finished()
 
+        assert ui_window.status_banner.text() == _BANNER_TEXT["COMPLETE"]
+        assert ui_window.current_file_label.text() == "Upload completed"
         assert ui_window.upload_progress.maximum() == 3
         assert ui_window.upload_progress.value() == 3
         assert "3" in ui_window.uploaded_label.text()
@@ -529,10 +531,16 @@ class TestUploadCompletionProgress:
 
         ui_window.on_upload_finished()
 
+        assert ui_window.status_banner.text() == _BANNER_TEXT["STOPPED"]
+        assert "1 image(s) still to upload" in ui_window.current_file_label.text()
         assert ui_window.upload_progress.maximum() == 2
         assert ui_window.upload_progress.value() == 1
         assert "1" in ui_window.uploaded_label.text()
         assert "1" in ui_window.pending_label.text()
+
+    def test_pause_and_stop_tooltips_say_when_to_use_them(self, ui_window):
+        assert "Short break" in ui_window.upload_pause_btn.toolTip()
+        assert "Done for now" in ui_window.upload_stop_btn.toolTip()
 
 
 # ---------------------------------------------------------------------------
