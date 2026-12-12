@@ -362,6 +362,19 @@ class TestWizardLayout:
             assert ui_window.eject_sd_checkbox.text() == "Eject SD card when done"
             assert ui_window.eject_sd_checkbox.isChecked() is False
 
+    def test_scan_reports_refused_files_separately(self, ui_window, monkeypatch):
+        warning = MagicMock()
+        monkeypatch.setattr("src.uploader.QMessageBox.warning", warning)
+        monkeypatch.setattr(ui_window, "log", MagicMock())
+        ui_window.scan_thread = MagicMock(refusals={"sd/empty.jpg": "empty file (0 bytes)"})
+
+        ui_window.on_scan_finished(1, 0, 2)
+
+        message = warning.call_args.args[2]
+        assert "Refused images:  1" in message
+        assert "Failed to register:  1" in message
+        ui_window.log.assert_any_call("Refused sd/empty.jpg: empty file (0 bytes)")
+
     def test_scan_thread_attribute_exists(self, ui_window):
         """scan_thread attribute is initialized to None."""
         assert hasattr(ui_window, "scan_thread")
