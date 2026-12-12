@@ -10,6 +10,7 @@ from PySide6.QtCore import QThread, Signal
 import logging
 
 from .api_client import APIClient
+from .power import keep_awake
 from .stats_tracker import StatsTracker
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,7 @@ class UploadManager(QThread):
     upload_started = Signal(str)  # filename
     upload_completed = Signal(str, int)  # filename, bytes
     upload_failed = Signal(str, str)  # filename, error
+    upload_retrying = Signal(str, str, float)  # filename, error, seconds until retry
     progress_update = Signal(int, int)  # uploaded_count, total_count
     stats_update = Signal(dict)  # statistics dictionary
     worker_count_changed = Signal(int)  # current worker count
@@ -33,10 +35,15 @@ class UploadManager(QThread):
     DEFAULT_WORKERS = 3
     MEASUREMENT_INTERVAL = 30  # seconds
     IMPROVEMENT_THRESHOLD = 0.10  # 10% improvement to increase workers
-    MAX_RETRIES = 5
-    RETRY_BASE_DELAY = 1.0  # seconds
+    # Waits between attempts are 2**N seconds for N = 1, 3, 5 ... 15. The last one (~9h)
+    # outlasts a night, so someone can attend to the problem before images are failed.
+    RETRY_EXPONENTS = range(1, 16, 2)
+    RETRY_BASE_DELAY = 1.0  # seconds, multiplies every wait
+    MAX_TRANSIENT_RETRIES = len(RETRY_EXPONENTS) + 1  # attempts for network errors and HTTP 5xx
+    MAX_RETRIES = 5  # attempts for any other retryable failure
     PAUSE_POLL_INTERVAL = 0.5  # seconds between pause-state checks in _worker
     PROGRESS_TICK_INTERVAL = 1.0  # seconds between progress-update ticks in _upload_loop
+    SUSPEND_GAP_THRESHOLD = 30  # seconds between ticks that suggest the computer slept
 
     def __init__(
         self,
@@ -188,8 +195,12 @@ class UploadManager(QThread):
             logger.warning(f"Error checking if {filename} uploaded: {e}")
             # Continue with upload attempt
 
-        # Retry loop
-        for attempt in range(self.MAX_RETRIES):
+        # Retry loop. Transient failures get a longer schedule than the rest, and each
+        # kind is counted separately so a mix doesn't cut either schedule short.
+        transient_failures = 0
+        other_failures = 0
+
+        while True:
             try:
                 # Upload the image
                 success, message = await client.upload_image(
@@ -211,46 +222,59 @@ class UploadManager(QThread):
 
                     self.upload_completed.emit(filename, file_size)
                     return True
-                else:
-                    # Upload failed
-                    logger.warning(f"Upload attempt {attempt + 1} failed for {filename}: {message}")
 
-                    # Don't retry permanent failures (4xx responses)
-                    if self._is_permanent_failure(message):
-                        logger.warning(f"Permanent failure for {filename}, not retrying: {message}")
-                        self.state_manager.increment_retry_count(image_id)
-                        self.state_manager.update_image_status(
-                            image_id, "failed", f"Upload failed: {message}"
-                        )
-                        self.upload_failed.emit(filename, message)
-                        return False
-
-                    if attempt < self.MAX_RETRIES - 1:
-                        # Wait before retry with exponential backoff
-                        delay = self.RETRY_BASE_DELAY * (2**attempt)
-                        await asyncio.sleep(delay)
-                    else:
-                        # All retries exhausted
-                        self.state_manager.increment_retry_count(image_id)
-                        self.state_manager.update_image_status(
-                            image_id, "failed", f"Upload failed: {message}"
-                        )
-                        self.upload_failed.emit(filename, message)
-                        return False
-
+                error_msg = f"Upload failed: {message}"
             except Exception as e:
-                logger.error(f"Exception during upload attempt {attempt + 1} for {filename}: {e}")
+                message = error_msg = str(e) or type(e).__name__
+                logger.error(f"Exception uploading {filename}: {message}")
 
-                if attempt < self.MAX_RETRIES - 1:
-                    delay = self.RETRY_BASE_DELAY * (2**attempt)
-                    await asyncio.sleep(delay)
-                else:
-                    error_msg = str(e)
-                    self.state_manager.increment_retry_count(image_id)
-                    self.state_manager.update_image_status(image_id, "failed", error_msg)
-                    self.upload_failed.emit(filename, error_msg)
-                    return False
+            if self._is_permanent_failure(message):
+                # Don't retry permanent failures (4xx responses)
+                delay = None
+            elif self._is_transient_failure(message):
+                delay = self._retry_delay(transient_failures, self.MAX_TRANSIENT_RETRIES)
+                transient_failures += 1
+            else:
+                delay = self._retry_delay(other_failures, self.MAX_RETRIES)
+                other_failures += 1
 
+            if delay is None:
+                logger.warning(f"Giving up on {filename}: {message}")
+                self.state_manager.increment_retry_count(image_id)
+                self.state_manager.update_image_status(image_id, "failed", error_msg)
+                self.upload_failed.emit(filename, message)
+                return False
+
+            logger.warning(f"Upload of {filename} failed, retrying in {delay:.0f}s: {message}")
+            self.upload_retrying.emit(filename, message, delay)
+
+            if not await self._backoff(delay):
+                # Stopped while waiting: leave the image ready for the next run
+                self.state_manager.update_image_status(image_id, "staged")
+                return False
+
+    def _retry_delay(self, previous_failures: int, max_attempts: int) -> Optional[float]:
+        """Seconds to wait before the next attempt, or None if attempts are exhausted."""
+        if previous_failures >= max_attempts - 1:
+            return None
+        return self.RETRY_BASE_DELAY * 2 ** self.RETRY_EXPONENTS[previous_failures]
+
+    async def _backoff(self, delay: float) -> bool:
+        """
+        Wait before a retry, and for as long as the upload is paused.
+
+        Waits in short steps because delays can last hours and Stop must stay responsive.
+
+        Returns:
+            True to go ahead with the retry, False if the upload was stopped
+        """
+        deadline = time.monotonic() + delay
+        while not self._should_stop:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and not self._paused:
+                return True
+            step = self.PAUSE_POLL_INTERVAL
+            await asyncio.sleep(min(step, remaining) if remaining > 0 else step)
         return False
 
     async def _worker(self, client: APIClient, queue: asyncio.Queue, semaphore: asyncio.Semaphore):
@@ -284,6 +308,16 @@ class UploadManager(QThread):
         on retry.
         """
         return message.startswith("HTTP 4")
+
+    @staticmethod
+    def _is_transient_failure(message: str) -> bool:
+        """Check if an upload failure is a server or connection problem likely to clear."""
+        return message.startswith(("HTTP 5", "Network error"))
+
+    def _log_suspend_gap(self, gap: float):
+        """Log an unexpectedly long gap between progress ticks, to help diagnose stalls."""
+        if gap > self.SUSPEND_GAP_THRESHOLD:
+            logger.warning(f"Upload loop did not run for {gap:.0f}s; computer may have been asleep")
 
     async def _upload_loop(self):
         """Main upload loop."""
@@ -332,6 +366,7 @@ class UploadManager(QThread):
 
                     # Update progress
                     current_time = time.time()
+                    self._log_suspend_gap(current_time - last_update_time)
                     if current_time - last_update_time >= self.PROGRESS_TICK_INTERVAL:
                         counts = self.state_manager.get_image_counts()
                         uploaded_count = counts.get("uploaded", 0)
@@ -363,8 +398,9 @@ class UploadManager(QThread):
                 # Wait for all tasks to complete
                 await queue.join()
 
-                # Send sentinel values to stop workers
-                for _ in range(self.current_workers):
+                # Send one sentinel per worker. current_workers may have been adjusted
+                # since they were created, and a worker without one would never exit.
+                for _ in workers:
                     await queue.put(None)
 
                 # Wait for workers to finish
@@ -390,7 +426,8 @@ class UploadManager(QThread):
             self.last_measurement_bytes = self.stats_tracker.total_bytes_uploaded
 
             # Run the async event loop
-            asyncio.run(self._upload_loop())
+            with keep_awake():
+                asyncio.run(self._upload_loop())
 
         except Exception as e:
             logger.error(f"Upload manager error: {e}", exc_info=True)

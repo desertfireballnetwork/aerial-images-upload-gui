@@ -9,6 +9,9 @@ Covers:
 - Using the "Retry Selected" button in the Failed Uploads tab
 """
 
+import time
+
+import aiohttp
 import pytest
 from pathlib import Path
 from aioresponses import aioresponses
@@ -16,11 +19,17 @@ from aioresponses import aioresponses
 from PySide6.QtCore import Qt
 
 from src.state_manager import StateManager
+from src.upload_manager import UploadManager
 
 from .conftest import CHECK_URL, UPLOAD_URL, _pre_stage_images, wait_for_thread_done, process_events
 
 
 pytestmark = pytest.mark.integration
+
+
+def _upload_request_count(mocked) -> int:
+    """Number of requests made to the upload endpoint."""
+    return sum(len(calls) for (_, url), calls in mocked.requests.items() if str(url) == UPLOAD_URL)
 
 
 class TestTransientFailures:
@@ -111,18 +120,21 @@ class TestPermanentFailures:
         integration_state_manager,
         staging_dir,
     ):
-        """When all 5 upload attempts return 500, the image is marked 'failed'."""
+        """When all 9 upload attempts return 500, the image is marked 'failed'."""
         images = _pre_stage_images(integration_state_manager, staging_dir, n=1)
         window = app_window
 
         with aioresponses() as m:
             m.post(CHECK_URL, status=200, body="0")
-            for _ in range(5):
+            for _ in range(9):
                 m.post(UPLOAD_URL, status=500, body="Internal Server Error")
 
             qtbot.mouseClick(window.upload_start_btn, Qt.MouseButton.LeftButton)
             wait_for_thread_done(qtbot, lambda: window.upload_thread, timeout=60_000)
             process_events()
+            # The mock raises a connection error (also retried) once its replies run out,
+            # so check the count rather than relying on the final status alone.
+            assert _upload_request_count(m) == 9
 
         counts = integration_state_manager.get_image_counts()
         assert counts["failed"] == 1
@@ -152,9 +164,9 @@ class TestPermanentFailures:
             m.post(CHECK_URL, status=200, body="0")
             m.post(UPLOAD_URL, status=200, body="SUCCESS")
 
-            # Image 1: 5 failures
+            # Image 1: 9 failures
             m.post(CHECK_URL, status=200, body="0")
-            for _ in range(5):
+            for _ in range(9):
                 m.post(UPLOAD_URL, status=500, body="Server Error")
 
             # Image 2: success
@@ -191,7 +203,7 @@ class TestRetryFromGUI:
         # --- First run: force failure ---
         with aioresponses() as m:
             m.post(CHECK_URL, status=200, body="0")
-            for _ in range(5):
+            for _ in range(9):
                 m.post(UPLOAD_URL, status=500, body="Server Error")
 
             qtbot.mouseClick(window.upload_start_btn, Qt.MouseButton.LeftButton)
@@ -239,7 +251,7 @@ class TestPermanentFailureNoRetry:
     ):
         """
         When the server returns HTTP 404 (invalid upload key), the image
-        should be marked failed immediately without burning through 5 retries.
+        should be marked failed immediately without burning through retries.
         Only 1 upload attempt should be made.
         """
         _pre_stage_images(integration_state_manager, staging_dir, n=1)
@@ -403,3 +415,109 @@ class TestCrashRecovery:
         counts = integration_state_manager.get_image_counts()
         assert counts["uploaded"] == 3
         assert counts.get("uploading", 0) == 0
+
+
+class TestOutageRecovery:
+    """Network and server outages are ridden out without failing images."""
+
+    def test_outage_then_recovery_uploads_everything(
+        self,
+        qtbot,
+        app_window,
+        upload_key,
+        integration_state_manager,
+        staging_dir,
+    ):
+        """Six mixed connection/server failures per image, then success."""
+        _pre_stage_images(integration_state_manager, staging_dir, n=2)
+        window = app_window
+        window.manual_radio.setChecked(True)
+        window.worker_spin.setValue(1)
+
+        with aioresponses() as m:
+            for _ in range(2):
+                m.post(CHECK_URL, status=200, body="0")
+                for _ in range(3):
+                    m.post(UPLOAD_URL, exception=aiohttp.ClientConnectionError("dropped"))
+                    m.post(UPLOAD_URL, status=503, body="Service Unavailable")
+                m.post(UPLOAD_URL, status=200, body="SUCCESS")
+
+            qtbot.mouseClick(window.upload_start_btn, Qt.MouseButton.LeftButton)
+            wait_for_thread_done(qtbot, lambda: window.upload_thread, timeout=60_000)
+            process_events()
+
+        counts = integration_state_manager.get_image_counts()
+        assert counts["uploaded"] == 2
+        assert counts["failed"] == 0
+
+    @staticmethod
+    def _start_and_wait_for_backoff(qtbot, window):
+        """Start the upload and return once the activity log reports a pending retry."""
+        qtbot.mouseClick(window.upload_start_btn, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(
+            lambda: "retrying in" in window.log_text.toPlainText(),
+            timeout=10_000,
+        )
+
+    def test_stop_during_long_wait_then_start_again(
+        self,
+        qtbot,
+        app_window,
+        upload_key,
+        integration_state_manager,
+        staging_dir,
+        monkeypatch,
+    ):
+        """Stop interrupts a long wait, the image stays staged, and Start uploads it."""
+        monkeypatch.setattr(UploadManager, "RETRY_BASE_DELAY", 15.0)  # first wait: 30s
+        _pre_stage_images(integration_state_manager, staging_dir, n=1)
+        window = app_window
+
+        with aioresponses() as m:
+            m.post(CHECK_URL, status=200, body="0", repeat=True)
+            m.post(UPLOAD_URL, status=503, body="Service Unavailable")
+            m.post(UPLOAD_URL, status=200, body="SUCCESS")
+
+            self._start_and_wait_for_backoff(qtbot, window)
+            log = window.log_text.toPlainText()
+            assert "IMG_0000.jpg (HTTP 503: Service Unavailable), retrying in 30s" in log
+
+            qtbot.mouseClick(window.upload_stop_btn, Qt.MouseButton.LeftButton)
+            wait_for_thread_done(qtbot, lambda: window.upload_thread, timeout=5_000)
+            process_events()
+
+            counts = integration_state_manager.get_image_counts()
+            assert counts["staged"] == 1
+            assert counts["failed"] == 0
+
+            qtbot.mouseClick(window.upload_start_btn, Qt.MouseButton.LeftButton)
+            wait_for_thread_done(qtbot, lambda: window.upload_thread, timeout=10_000)
+            process_events()
+
+        assert integration_state_manager.get_image_counts()["uploaded"] == 1
+
+    def test_closing_window_during_long_wait_is_prompt(
+        self,
+        qtbot,
+        app_window,
+        upload_key,
+        integration_state_manager,
+        staging_dir,
+        monkeypatch,
+    ):
+        """Closing the window doesn't block until the retry is due."""
+        monkeypatch.setattr(UploadManager, "RETRY_BASE_DELAY", 15.0)  # first wait: 30s
+        _pre_stage_images(integration_state_manager, staging_dir, n=1)
+        window = app_window
+
+        with aioresponses() as m:
+            m.post(CHECK_URL, status=200, body="0")
+            m.post(UPLOAD_URL, status=503, body="Service Unavailable")
+
+            self._start_and_wait_for_backoff(qtbot, window)
+            started = time.monotonic()
+            window.close()
+            assert time.monotonic() - started < 5
+
+        assert not window.upload_thread.isRunning()
+        assert integration_state_manager.get_image_counts()["staged"] == 1

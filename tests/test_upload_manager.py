@@ -1,6 +1,10 @@
 """Unit tests for UploadManager._adjust_worker_count (no QThread started)."""
 
+import asyncio
+import logging
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock
 import pytest
@@ -357,3 +361,244 @@ class TestDeleteStagingAfterUpload:
         assert result is True
         assert not image_file.exists()
         assert client.upload_image.call_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Retry schedule
+# ---------------------------------------------------------------------------
+
+TRANSIENT_WAITS = [2, 8, 32, 128, 512, 2048, 8192, 32768]
+OTHER_WAITS = [2, 8, 32, 128]
+
+
+@pytest.fixture()
+def image_file(tmp_path):
+    f = tmp_path / "img.jpg"
+    f.write_bytes(b"abc")
+    return f
+
+
+@pytest.fixture()
+def recorded_waits(manager, monkeypatch):
+    """Replace real waiting with a record of the requested delays."""
+    waits = []
+
+    async def _record(delay):
+        waits.append(delay)
+        return True
+
+    monkeypatch.setattr(manager, "_backoff", _record)
+    return waits
+
+
+def _client(**upload_image_kwargs):
+    client = MagicMock()
+    client.check_image_uploaded = AsyncMock(return_value=False)
+    client.upload_image = AsyncMock(**upload_image_kwargs)
+    return client
+
+
+class TestRetrySchedule:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message, expected_waits",
+        [
+            ("HTTP 500: Internal Server Error", TRANSIENT_WAITS),
+            ("HTTP 503: Service Unavailable", TRANSIENT_WAITS),
+            ("Network error: dropped", TRANSIENT_WAITS),
+            ("Network error: TimeoutError", TRANSIENT_WAITS),
+            ("ERROR - something", OTHER_WAITS),
+            ("[Errno 2] No such file or directory", OTHER_WAITS),
+            ("HTTP 404: Not Found", []),
+        ],
+    )
+    async def test_waits_until_exhausted(
+        self, manager, image_file, recorded_waits, message, expected_waits
+    ):
+        failures = []
+        manager.upload_failed.connect(lambda name, error: failures.append((name, error)))
+        client = _client(return_value=(False, message))
+
+        assert await manager._upload_single_image(client, _image_data(image_file)) is False
+
+        assert recorded_waits == expected_waits
+        assert client.upload_image.await_count == len(expected_waits) + 1
+        assert failures == [("img.jpg", message)]
+
+    @pytest.mark.asyncio
+    async def test_mixed_failures_use_separate_counters(self, manager, image_file, recorded_waits):
+        """Network and 5xx failures share one schedule; other failures don't advance it."""
+        client = _client(
+            side_effect=[
+                (False, "Network error: dropped"),
+                (False, "HTTP 503: Service Unavailable"),
+                (False, "ERROR - something"),
+                (False, "HTTP 500: Internal Server Error"),
+                (True, "SUCCESS"),
+            ]
+        )
+
+        assert await manager._upload_single_image(client, _image_data(image_file)) is True
+        assert recorded_waits == [2, 8, 2, 32]
+
+    @pytest.mark.asyncio
+    async def test_unexpected_exception_is_retried(self, manager, image_file, recorded_waits):
+        client = _client(side_effect=[RuntimeError("boom"), (True, "SUCCESS")])
+
+        assert await manager._upload_single_image(client, _image_data(image_file)) is True
+        assert recorded_waits == [2]
+
+
+class TestBackoff:
+    @pytest.mark.asyncio
+    async def test_waits_full_delay(self, manager):
+        started = time.monotonic()
+        assert await manager._backoff(0.2) is True
+        assert time.monotonic() - started >= 0.2
+
+    @pytest.mark.asyncio
+    async def test_stop_ends_wait_early(self, manager):
+        waiting = asyncio.create_task(manager._backoff(3600))
+        await asyncio.sleep(0.05)
+        manager.stop()
+        assert await asyncio.wait_for(waiting, timeout=5) is False
+
+    @pytest.mark.asyncio
+    async def test_retry_is_held_while_paused(self, manager):
+        manager.PAUSE_POLL_INTERVAL = 0.01
+        manager.pause()
+        waiting = asyncio.create_task(manager._backoff(0))
+        await asyncio.sleep(0.1)
+        assert not waiting.done()
+        manager.resume()
+        assert await asyncio.wait_for(waiting, timeout=5) is True
+
+
+# ---------------------------------------------------------------------------
+# _upload_loop / run
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def fake_api(monkeypatch):
+    """Replace APIClient with a mock whose uploads succeed."""
+    client = _client(return_value=(True, "SUCCESS"))
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=client)
+    context.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr("src.upload_manager.APIClient", lambda base_url: context)
+    return client
+
+
+@pytest.fixture()
+def staged_images(mock_state_manager, tmp_path):
+    for i in range(3):
+        f = tmp_path / f"img_{i}.jpg"
+        f.write_bytes(b"abc")
+        mock_state_manager.add_image(
+            filename=f.name,
+            staging_path=str(f),
+            upload_key="survey-key-row",
+            image_type="survey",
+            file_size=3,
+        )
+
+
+@pytest.mark.asyncio
+async def test_batch_finishes_after_worker_count_is_lowered(
+    manager, mock_state_manager, fake_api, staged_images
+):
+    """Auto-optimise lowering the count mid-batch must not leave workers waiting forever."""
+    manager.MEASUREMENT_INTERVAL = 30  # only the adjustment forced below takes effect
+    manager.PROGRESS_TICK_INTERVAL = 0.01
+    manager.last_measurement_time = time.time()
+    finished = []
+    manager.finished.connect(lambda: finished.append(True))
+
+    async def _upload(*_args):
+        if manager.current_workers == UploadManager.DEFAULT_WORKERS:
+            _force_last_measurement(manager)
+            manager.last_throughput = 1e12
+            manager._adjust_worker_count()
+        return True, "SUCCESS"
+
+    fake_api.upload_image.side_effect = _upload
+
+    await asyncio.wait_for(manager._upload_loop(), timeout=10)
+
+    assert manager.current_workers == UploadManager.DEFAULT_WORKERS - 1
+    assert finished == [True]
+    assert mock_state_manager.get_image_counts()["uploaded"] == 3
+
+
+class TestRunKeepsAwake:
+    @pytest.fixture()
+    def awake_events(self, monkeypatch):
+        """Record entry to and exit from keep_awake with the calling thread."""
+        events = []
+
+        @contextmanager
+        def _recorder():
+            events.append(("held", threading.get_ident()))
+            try:
+                yield
+            finally:
+                events.append(("released", threading.get_ident()))
+
+        monkeypatch.setattr("src.upload_manager.keep_awake", _recorder)
+        return events
+
+    @pytest.mark.parametrize("outcome", ["finish", "stop", "crash"])
+    def test_held_during_upload_and_released(
+        self, manager, fake_api, staged_images, awake_events, outcome
+    ):
+        manager.PROGRESS_TICK_INTERVAL = 0.01
+        held_during_upload = []
+
+        async def _upload(*_args):
+            held_during_upload.append([name for name, _ in awake_events] == ["held"])
+            if outcome == "stop":
+                manager.stop()
+            return True, "SUCCESS"
+
+        fake_api.upload_image.side_effect = _upload
+        if outcome == "crash":
+            manager.state_manager = MagicMock()
+            manager.state_manager.reset_stuck_uploading.side_effect = RuntimeError("boom")
+
+        worker = threading.Thread(target=manager.run, daemon=True)
+        worker.start()
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+
+        assert [name for name, _ in awake_events] == ["held", "released"]
+        assert {ident for _, ident in awake_events} == {worker.ident}
+        if outcome != "crash":
+            assert held_during_upload and all(held_during_upload)
+
+
+class TestSuspendGapLog:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("jump, expect_warning", [(600, True), (0, False)])
+    async def test_clock_jump_between_ticks(
+        self, manager, fake_api, staged_images, monkeypatch, caplog, jump, expect_warning
+    ):
+        """A 10-minute jump while uploading is logged; normal ticks are not."""
+        manager.set_manual_workers(1)
+        manager.PROGRESS_TICK_INTERVAL = 0.01
+        offset = [0]
+        fake_time = MagicMock(wraps=time)
+        fake_time.time.side_effect = lambda: time.time() + offset[0]
+        monkeypatch.setattr("src.upload_manager.time", fake_time)
+
+        async def _upload(*_args):
+            offset[0] = jump
+            await asyncio.sleep(0.05)
+            return True, "SUCCESS"
+
+        fake_api.upload_image.side_effect = _upload
+
+        with caplog.at_level(logging.WARNING, logger="src.upload_manager"):
+            await asyncio.wait_for(manager._upload_loop(), timeout=10)
+
+        assert ("may have been asleep" in caplog.text) is expect_warning

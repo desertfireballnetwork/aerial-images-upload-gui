@@ -1,5 +1,7 @@
 """Tests for API client functionality."""
 
+import asyncio
+
 import pytest
 import aiohttp
 from aioresponses import aioresponses
@@ -112,7 +114,21 @@ async def test_upload_image_network_error(sample_image):
         async with APIClient() as client:
             success, message = await client.upload_image("test-key", "survey", sample_image)
             assert success is False
-            assert "dropped" in message
+            assert message == "Network error: dropped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [asyncio.TimeoutError(), ConnectionResetError("reset")])
+async def test_upload_image_timeout_and_reset_are_network_errors(sample_image, error):
+    """Timeouts (whose text is empty) and raw socket errors are reported as network errors."""
+    with aioresponses() as m:
+        m.post(UPLOAD_URL, exception=error)
+        async with APIClient() as client:
+            success, message = await client.upload_image("test-key", "survey", sample_image)
+            assert success is False
+            prefix, reason = message.split(": ", 1)
+            assert prefix == "Network error"
+            assert reason
 
 
 @pytest.mark.asyncio
@@ -123,6 +139,7 @@ async def test_upload_image_file_not_found(tmp_path):
         success, message = await client.upload_image("test-key", "survey", missing)
         assert success is False
         assert message  # some error string is returned
+        assert not message.startswith("Network error")
 
 
 @pytest.mark.asyncio

@@ -53,9 +53,38 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: poetry run pytest --cov=src --cov-report=xml
 
+  # Checks the stay-awake request against the real Windows API
+  test-windows-power:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Poetry
+        uses: snok/install-poetry@v1
+        with:
+          version: 1.7.1
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      - name: Install dependencies
+        run: poetry install
+
+      - name: Run power tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: poetry run pytest tests/test_power.py
+
   build-windows:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: [test, test-windows-power]
     runs-on: windows-latest
     defaults:
       run:
