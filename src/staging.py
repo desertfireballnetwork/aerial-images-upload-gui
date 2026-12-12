@@ -18,27 +18,39 @@ logger = logging.getLogger(__name__)
 IMAGE_EXTENSIONS = {".jpg", ".JPG", ".jpeg", ".JPEG"}
 
 
-def _extract_exif_timestamp(image_path: Path) -> Optional[str]:
+def _extract_exif_timestamp(image_path: Path, *, validate_header: bool = False) -> Optional[str]:
     """
     Extract EXIF DateTimeOriginal from image.
 
     Args:
         image_path: Path to the image file
+        validate_header: Reject unreadable images during registration only.
 
     Returns:
         ISO format timestamp string, or None if not available
     """
     try:
-        with Image.open(image_path) as img:
-            exif = img.getexif()
-            if exif and 36867 in exif:  # DateTimeOriginal tag
-                # EXIF datetime format is "YYYY:MM:DD HH:MM:SS"
-                exif_time = exif[36867]
-                # Convert to ISO format
-                dt = datetime.strptime(exif_time, "%Y:%m:%d %H:%M:%S")
-                return dt.isoformat()
-    except Exception as e:
-        logger.warning(f"Could not extract EXIF timestamp from {image_path.name}: {e}")
+        image = Image.open(image_path)
+    except Image.DecompressionBombError:
+        # Large orthomosaics can exceed Pillow's pixel limit. Do not decode them.
+        image = None
+    except (OSError, SyntaxError, ValueError) as exc:
+        if validate_header:
+            raise ValueError("unreadable image header") from exc
+        image = None
+
+    if image is not None:
+        try:
+            with image as img:
+                exif = img.getexif()
+                if exif and 36867 in exif:  # DateTimeOriginal tag
+                    # EXIF datetime format is "YYYY:MM:DD HH:MM:SS"
+                    exif_time = exif[36867]
+                    # Convert to ISO format
+                    dt = datetime.strptime(exif_time, "%Y:%m:%d %H:%M:%S")
+                    return dt.isoformat()
+        except Exception as e:
+            logger.warning(f"Could not extract EXIF timestamp from {image_path.name}: {e}")
 
     # Fallback to file modification time
     try:
@@ -307,6 +319,7 @@ class FolderScanner(QThread):
         self.image_type = image_type
         self.upload_key = upload_key
         self.state_manager = state_manager
+        self.refusals = {}
         self._should_stop = False
 
     def stop(self):
@@ -354,14 +367,16 @@ class FolderScanner(QThread):
                     skipped += 1
                     continue
 
-                # Extract EXIF timestamp
-                exif_timestamp = _extract_exif_timestamp(img_path)
-
-                # Get file size
                 try:
                     file_size = img_path.stat().st_size
-                except OSError:
-                    file_size = None
+                    if file_size == 0:
+                        raise ValueError("empty file (0 bytes)")
+                    exif_timestamp = _extract_exif_timestamp(img_path, validate_header=True)
+                except (OSError, ValueError) as exc:
+                    relative = str(img_path.relative_to(self.staging_dir))
+                    self.refusals[relative] = str(exc)
+                    failed += 1
+                    continue
 
                 # Register in database
                 try:

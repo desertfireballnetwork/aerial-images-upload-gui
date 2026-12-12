@@ -1639,7 +1639,13 @@ class UploaderWindow(QMainWindow):
             f"Already staged:  {skipped}\n"
         )
         if failed:
-            msg += f"Failed to register:  {failed}\n"
+            refusals = self.scan_thread.refusals
+            if refusals:
+                msg += f"Refused images:  {len(refusals)} (see activity log)\n"
+                for filename, reason in refusals.items():
+                    self.log(f"Refused {filename}: {reason}")
+            if failed > len(refusals):
+                msg += f"Failed to register:  {failed - len(refusals)}\n"
         msg += f"\nYou can now start the upload in Step 4."
 
         if failed:

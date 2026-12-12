@@ -388,6 +388,29 @@ class TestStagingCopierNoDb:
 
 
 class TestFolderScanner:
+    def test_refuses_bad_files_without_losing_good_images(self, tmp_path, mock_state_manager):
+        (tmp_path / "empty.jpg").touch()
+        (tmp_path / "text.jpg").write_bytes(b"not a photo")
+        Image.new("RGB", (10, 10)).save(tmp_path / "good.jpg")
+        scanner = FolderScanner(tmp_path, "survey", "test-key", mock_state_manager)
+        finished = MagicMock()
+        scanner.finished.connect(finished)
+        scanner.run()
+
+        finished.assert_called_once_with(1, 0, 2)
+        assert mock_state_manager.get_all_staging_paths() == {str(tmp_path / "good.jpg")}
+        assert scanner.refusals == {
+            "empty.jpg": "empty file (0 bytes)",
+            "text.jpg": "unreadable image header",
+        }
+
+    def test_pillow_pixel_limit_is_not_a_bad_header(self, tmp_path, mock_state_manager):
+        Image.new("RGB", (10, 10)).save(tmp_path / "large.jpg")
+        scanner = FolderScanner(tmp_path, "survey", "test-key", mock_state_manager)
+        with patch.object(Image, "MAX_IMAGE_PIXELS", 10):
+            scanner.run()
+        assert mock_state_manager.get_image_counts()["staged"] == 1
+
     def test_scans_and_registers_images(self, tmp_path, mock_state_manager):
         """FolderScanner registers un-tracked images in the DB."""
         staging = tmp_path / "staging"
