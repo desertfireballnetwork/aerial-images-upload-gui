@@ -10,6 +10,8 @@ Cross-platform GUI application for staging drone survey images uploading them to
 - **Parallel Uploads**: Auto-optimizing concurrent uploads (1-10 workers) to saturate Starlink bandwidth.
 - **Smart Ordering**: Uploads images in chronological order based on EXIF timestamps.
 - **Progress Tracking**: Real-time statistics including instantaneous rate, 1hr/12hr averages, and ETA.
+- **Outage Recovery**: Network and server errors are retried with increasing waits for about 12 hours. To retry straight away, press Stop then Start.
+- **Stays Awake (Windows)**: The computer and screen stay on during uploads. Closing the lid or pressing the power button still puts the computer to sleep.
 - **Crash Recovery**: Persistent state allows resuming uploads after application restart.
 - **Image Type Selection**: Configure whether images are survey, training_true, or training_false per batch
 - **Disk Space Monitoring**: Warns when storage is low, prevents copying when critically low
@@ -51,6 +53,7 @@ Settings are persisted in `config.json`:
 - **staging.py**: Multi-threaded image copying with retry logic
 - **upload_manager.py**: Async upload queue with adaptive concurrency
 - **api_client.py**: HTTP client for DFN webapp REST API
+- **power.py**: Prevents Windows idle sleep during uploads
 - **stats_tracker.py**: Upload statistics and rate calculations
 - **uploader.py**: PySide6 main GUI application
 

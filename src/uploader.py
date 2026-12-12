@@ -1724,6 +1724,7 @@ class UploaderWindow(QMainWindow):
         self.upload_thread.upload_started.connect(self.on_upload_started)
         self.upload_thread.upload_completed.connect(self.on_upload_completed)
         self.upload_thread.upload_failed.connect(self.on_upload_failed)
+        self.upload_thread.upload_retrying.connect(self.on_upload_retrying)
         self.upload_thread.progress_update.connect(self.on_upload_progress)
         self.upload_thread.stats_update.connect(self.on_stats_update)
         self.upload_thread.worker_count_changed.connect(self.on_worker_count_changed)
@@ -1770,6 +1771,13 @@ class UploaderWindow(QMainWindow):
         """Handle upload failed."""
         self.log(f"Failed: {filename} — {error}")
         self.update_counts()
+
+    def on_upload_retrying(self, filename, error, delay):
+        """Handle a failed attempt that will be retried."""
+        # Server error bodies can be whole HTML pages; the first line is enough here
+        reason = (error.splitlines() or [""])[0][:120]
+        wait = self.stats_tracker.format_time(int(delay))
+        self.log(f"Upload problem on {filename} ({reason}), retrying in {wait}")
 
     def on_upload_progress(self, uploaded, total):
         """Handle upload progress."""

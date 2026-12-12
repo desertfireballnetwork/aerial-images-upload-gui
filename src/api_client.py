@@ -2,6 +2,7 @@
 API client for communicating with DFN webapp upload endpoints.
 """
 
+import asyncio
 import mimetypes
 import ssl
 
@@ -178,9 +179,11 @@ class APIClient:
                         )
                         return False, f"HTTP {response.status}: {text}"
 
-        except aiohttp.ClientError as e:
-            logger.error(f"Network error uploading {file_path.name}: {e}")
-            return False, str(e)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError) as e:
+            # str(TimeoutError()) is empty, so fall back to the exception name
+            reason = str(e) or type(e).__name__
+            logger.error(f"Network error uploading {file_path.name}: {reason}")
+            return False, f"Network error: {reason}"
         except OSError as e:
             logger.error(f"File error uploading {file_path.name}: {e}")
             return False, str(e)
